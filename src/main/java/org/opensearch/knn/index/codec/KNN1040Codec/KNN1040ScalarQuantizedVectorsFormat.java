@@ -17,8 +17,10 @@ import org.apache.lucene.codecs.lucene104.Lucene104ScalarQuantizedVectorsWriter;
 import org.apache.lucene.codecs.lucene99.Lucene99FlatVectorsFormat;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
+import org.apache.lucene.util.quantization.QuantizedByteVectorValues;
 import org.opensearch.knn.index.VectorDataType;
 import org.opensearch.knn.index.engine.KNNEngine;
+import org.opensearch.knn.index.util.WarmupUtil;
 import org.opensearch.knn.memoryoptsearch.faiss.FlatVectorsScorerProvider;
 
 import java.io.IOException;
@@ -84,11 +86,26 @@ public class KNN1040ScalarQuantizedVectorsFormat extends Lucene104ScalarQuantize
 
     @Override
     public FlatVectorsReader fieldsReader(SegmentReadState state) throws IOException {
-        return new Lucene104ScalarQuantizedVectorsReader(
-            state,
-            rawVectorFormat.fieldsReader(state),
-            KNN_1040_SCALAR_QUANTIZED_VECTOR_SCORER
-        );
+        return fieldsReader(state, rawVectorFormat.fieldsReader(state));
+    }
+
+    private Lucene104ScalarQuantizedVectorsReader fieldsReader(SegmentReadState state, FlatVectorsReader rawReader) throws IOException {
+        return new Lucene104ScalarQuantizedVectorsReader(state, rawReader, KNN_1040_SCALAR_QUANTIZED_VECTOR_SCORER);
+    }
+
+    /** Read each field slice once, keeping the raw slice visible so warmup can skip Direct I/O. */
+    boolean warmUp(SegmentReadState state, String field) throws IOException {
+        final FlatVectorsReader rawReader = rawVectorFormat.fieldsReader(state);
+        // Lucene's SQ reader owns the raw reader, including on construction failure.
+        try (Lucene104ScalarQuantizedVectorsReader reader = fieldsReader(state, rawReader)) {
+            final QuantizedByteVectorValues codes = reader.getQuantizedVectorValues(field);
+            if (codes == null || codes.size() == 0) {
+                return false;
+            }
+            WarmupUtil.readAll(codes);
+            WarmupUtil.readAll(rawReader.getFloatVectorValues(field));
+            return true;
+        }
     }
 
     @Override
